@@ -9,6 +9,8 @@ import math
 import struct
 import wave
 import logging
+import time
+from collections import OrderedDict
 from io import BytesIO
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -17,13 +19,55 @@ from threading import Lock
 from fastapi import FastAPI, HTTPException, Request
 from starlette.concurrency import run_in_threadpool
 
+from ser_labels import SER_LABELS, normalize_emotion_label
+from ser_model import MultilingualSER
+
+logger = logging.getLogger("captionai.ser")
+
+
+def _read_ser_float(name: str, default: float) -> float:
+    raw_value = os.getenv(name)
+    if raw_value is None:
+        return default
+    try:
+        value = float(raw_value)
+    except ValueError:
+        logger.warning("%s is invalid; using its default", name)
+        return default
+    if not math.isfinite(value):
+        logger.warning("%s must be finite; using its default", name)
+        return default
+    if not 0.0 <= value <= 1.0:
+        logger.warning("%s must be between 0 and 1; clamping the value", name)
+        return min(1.0, max(0.0, value))
+    return value
+
+
+def _read_ser_sample_rate() -> int:
+    raw_value = os.getenv("SER_SAMPLE_RATE")
+    if raw_value is None:
+        return 16000
+    try:
+        return int(raw_value)
+    except ValueError:
+        logger.warning("SER_SAMPLE_RATE is invalid; using 16000 Hz")
+        return 16000
+
+
 MODEL_NAME = os.getenv("WHISPER_MODEL", "base")
 EMOTION_MODEL_NAME = os.getenv("SER_MODEL", "superb/wav2vec2-base-superb-er")
 COMPARISON_MODEL_NAME = "speechbrain/emotion-recognition-wav2vec2-IEMOCAP"
 COMPARISON_MODEL_REVISION = "39fb968b86d0ad16b048b8bdd6e7645533e200e6"
 EMOTION_ENABLED = os.getenv("SER_ENABLED", "true").strip().lower() not in {"0", "false", "no"}
-SER_MIN_CONFIDENCE = float(os.getenv("SER_MIN_CONFIDENCE", "0.70"))
-SER_MIN_MARGIN = float(os.getenv("SER_MIN_MARGIN", "0.20"))
+SER_MIN_CONFIDENCE = _read_ser_float("SER_MIN_CONFIDENCE", 0.70)
+SER_MIN_MARGIN = _read_ser_float("SER_MIN_MARGIN", 0.20)
+SER_CONFIDENCE_THRESHOLD = _read_ser_float("SER_CONFIDENCE_THRESHOLD", 0.60)
+SER_SMOOTHING_ALPHA = _read_ser_float("SER_SMOOTHING_ALPHA", 0.60)
+SER_SAMPLE_RATE = _read_ser_sample_rate()
+_ser_model_path = Path(os.getenv("SER_MODEL_PATH", "models/hindi_telugu_ser")).expanduser()
+MULTILINGUAL_SER_MODEL_PATH = (
+    _ser_model_path if _ser_model_path.is_absolute() else Path(__file__).parent / _ser_model_path
+)
 MAX_AUDIO_BYTES = 1024 * 1024
 ALLOWED_LANGUAGES = {"en", "hi", "te"}
 EMOTION_LANGUAGES = {"en"}
@@ -36,9 +80,12 @@ COMPARISON_MODEL = None
 COMPARISON_MODEL_LOCK = Lock()
 COMPARISON_MODEL_LOAD_ERROR = None
 COMPARISON_MODEL_LOAD_REASON = None
+MULTILINGUAL_EMOTION_MODEL = None
+MULTILINGUAL_EMOTION_LOAD_ERROR = None
+SER_SMOOTHING_LOCK = Lock()
+SER_SMOOTHING_STATE: OrderedDict[str, tuple[dict[str, float], float]] = OrderedDict()
 SPEECH_VAD_READY = False
 SPEECH_VAD_LOAD_ERROR = None
-logger = logging.getLogger("captionai.ser")
 
 
 def load_model() -> None:
@@ -79,6 +126,34 @@ def load_emotion_model() -> None:
         logger.warning("Speech emotion model could not be loaded (%s)", EMOTION_LOAD_ERROR)
 
 
+def load_multilingual_emotion_model() -> None:
+    global MULTILINGUAL_EMOTION_MODEL, MULTILINGUAL_EMOTION_LOAD_ERROR
+    if not EMOTION_ENABLED:
+        return
+    if SER_SAMPLE_RATE not in {8000, 16000}:
+        MULTILINGUAL_EMOTION_LOAD_ERROR = "InvalidSampleRate"
+        logger.warning("SER_SAMPLE_RATE must be either 8000 or 16000 Hz for Silero VAD")
+        return
+    if not MULTILINGUAL_SER_MODEL_PATH.is_dir():
+        MULTILINGUAL_EMOTION_LOAD_ERROR = "ModelNotFound"
+        logger.info(
+            "Hindi/Telugu SER checkpoint is not installed at %s",
+            MULTILINGUAL_SER_MODEL_PATH,
+        )
+        return
+    try:
+        MULTILINGUAL_EMOTION_MODEL = MultilingualSER.load(
+            MULTILINGUAL_SER_MODEL_PATH,
+            SER_SAMPLE_RATE,
+        )
+    except Exception as error:
+        MULTILINGUAL_EMOTION_LOAD_ERROR = type(error).__name__
+        logger.warning(
+            "Hindi/Telugu speech emotion model could not be loaded (%s)",
+            MULTILINGUAL_EMOTION_LOAD_ERROR,
+        )
+
+
 def load_comparison_model() -> None:
     global COMPARISON_MODEL, COMPARISON_MODEL_LOAD_ERROR, COMPARISON_MODEL_LOAD_REASON
     if not EMOTION_ENABLED:
@@ -117,6 +192,7 @@ async def lifespan(_app: FastAPI):
     await run_in_threadpool(load_model)
     await run_in_threadpool(load_speech_vad)
     await run_in_threadpool(load_emotion_model)
+    await run_in_threadpool(load_multilingual_emotion_model)
     await run_in_threadpool(load_comparison_model)
     yield
 
@@ -140,6 +216,16 @@ def health():
             "ready": EMOTION_MODEL is not None,
             "model": EMOTION_MODEL_NAME,
             "supportedLanguages": sorted(EMOTION_LANGUAGES),
+        },
+        "multilingualEmotion": {
+            "enabled": EMOTION_ENABLED,
+            "ready": MULTILINGUAL_EMOTION_MODEL is not None,
+            "model": MULTILINGUAL_SER_MODEL_PATH.name,
+            "supportedLanguages": ["hi", "te"],
+            "labels": list(SER_LABELS),
+            "sampleRateHz": SER_SAMPLE_RATE,
+            "confidenceThreshold": SER_CONFIDENCE_THRESHOLD,
+            "error": MULTILINGUAL_EMOTION_LOAD_ERROR,
         },
         "emotionComparison": {
             "enabled": EMOTION_ENABLED,
@@ -210,6 +296,26 @@ def limit_repeated_words(text: str) -> str:
         text,
         flags=re.IGNORECASE,
     )
+
+
+def is_reliable_transcription_segment(segment) -> bool:
+    """Drop likely silence hallucinations and decoder loops, when metadata exists."""
+    no_speech_probability = getattr(segment, "no_speech_prob", None)
+    average_log_probability = getattr(segment, "avg_logprob", None)
+    compression_ratio = getattr(segment, "compression_ratio", None)
+
+    if compression_ratio is not None and math.isfinite(compression_ratio) and compression_ratio > 2.4:
+        return False
+    if (
+        no_speech_probability is not None
+        and average_log_probability is not None
+        and math.isfinite(no_speech_probability)
+        and math.isfinite(average_log_probability)
+        and no_speech_probability > 0.6
+        and average_log_probability < -1.0
+    ):
+        return False
+    return True
 
 
 def has_speech_energy(path: str) -> bool:
@@ -313,7 +419,7 @@ def contains_speech_with_vad(audio: bytes) -> tuple[bool, int]:
     )
     speech_samples = sum(max(0, segment["end"] - segment["start"]) for segment in segments)
     speech_duration_ms = round(speech_samples * 1000 / target_rate)
-    return speech_duration_ms >= 350, speech_duration_ms
+    return speech_duration_ms >= 700, speech_duration_ms
 
 
 def classify_emotion_file(path: str) -> dict[str, object] | None:
@@ -346,6 +452,8 @@ def classify_emotion_file(path: str) -> dict[str, object] | None:
             "emotionConfidence": None,
             "supported": True,
             "uncertain": True,
+            "insufficientAudio": True,
+            "scores": {},
             "modelComparison": {"existing": {"emotion": None, "score": 0.0, "margin": 0.0, "scores": {}}},
         }
 
@@ -362,31 +470,12 @@ def classify_emotion_file(path: str) -> dict[str, object] | None:
     score = float(prediction.get("score", 0))
     runner_up_score = float(predictions[1].get("score", 0)) if len(predictions) > 1 else 0.0
     label = str(prediction.get("label", "")).strip().lower()
-    emotion = {
-        "neu": "neutral",
-        "neutral": "neutral",
-        "hap": "happy",
-        "happy": "happy",
-        "happiness": "happy",
-        "ang": "angry",
-        "angry": "angry",
-        "sad": "sad",
-    }.get(label)
-    label_map = {
-        "neu": "neutral",
-        "neutral": "neutral",
-        "hap": "happy",
-        "happy": "happy",
-        "happiness": "happy",
-        "ang": "angry",
-        "angry": "angry",
-        "sad": "sad",
-    }
+    emotion = normalize_emotion_label(label)
     all_scores: dict[str, float] = {}
     for item in predictions:
         raw_label = str(item.get("label", "")).strip().lower()
         score_value = float(item.get("score", 0))
-        normalized_label = label_map.get(raw_label, raw_label or "unknown")
+        normalized_label = normalize_emotion_label(raw_label) or raw_label or "unknown"
         all_scores[normalized_label] = round(max(all_scores.get(normalized_label, 0.0), score_value), 3)
     margin = score - runner_up_score
     comparison = {"emotion": emotion, "score": round(score, 3), "margin": round(margin, 3), "scores": all_scores}
@@ -396,6 +485,7 @@ def classify_emotion_file(path: str) -> dict[str, object] | None:
             "emotionConfidence": None,
             "supported": True,
             "uncertain": True,
+            "scores": all_scores,
             "modelComparison": {"existing": comparison},
         }
     if emotion is None:
@@ -404,6 +494,7 @@ def classify_emotion_file(path: str) -> dict[str, object] | None:
             "emotionConfidence": None,
             "supported": True,
             "uncertain": True,
+            "scores": all_scores,
             "modelComparison": {"existing": comparison},
         }
     return {
@@ -411,8 +502,106 @@ def classify_emotion_file(path: str) -> dict[str, object] | None:
         "emotionConfidence": score,
         "supported": True,
         "uncertain": False,
+        "scores": all_scores,
         "modelComparison": {"existing": comparison},
     }
+
+
+def smooth_ser_scores(session_id: str | None, scores: dict[str, float]) -> dict[str, float]:
+    if not session_id:
+        return scores
+    alpha = min(1.0, max(0.0, SER_SMOOTHING_ALPHA))
+    now = time.monotonic()
+    with SER_SMOOTHING_LOCK:
+        stale_ids = [
+            key for key, state in SER_SMOOTHING_STATE.items()
+            if now - state[1] > 1800
+        ]
+        for key in stale_ids:
+            SER_SMOOTHING_STATE.pop(key, None)
+
+        previous = SER_SMOOTHING_STATE.get(session_id)
+        if previous:
+            previous_scores = previous[0]
+            smoothed = {
+                label: alpha * scores[label] + (1 - alpha) * previous_scores.get(label, scores[label])
+                for label in SER_LABELS
+            }
+        else:
+            smoothed = dict(scores)
+
+        SER_SMOOTHING_STATE[session_id] = (smoothed, now)
+        SER_SMOOTHING_STATE.move_to_end(session_id)
+        while len(SER_SMOOTHING_STATE) > 512:
+            SER_SMOOTHING_STATE.popitem(last=False)
+        return dict(smoothed)
+
+
+def classify_multilingual_emotion_file(
+    path: str,
+    session_id: str | None = None,
+) -> dict[str, object]:
+    if MULTILINGUAL_EMOTION_MODEL is None:
+        return {
+            "emotion": None,
+            "emotionConfidence": None,
+            "supported": True,
+            "unavailable": True,
+            "scores": {},
+        }
+
+    with wave.open(path, "rb") as audio_file:
+        if audio_file.getsampwidth() != 2 or audio_file.getcomptype() != "NONE":
+            raise HTTPException(status_code=400, detail="Audio must use uncompressed 16-bit PCM WAV")
+        input_sample_rate = audio_file.getframerate()
+    if input_sample_rate != 16000:
+        raise HTTPException(status_code=400, detail="Audio must be sampled at 16 kHz")
+
+    from faster_whisper.audio import decode_audio
+
+    samples = decode_audio(path, sampling_rate=SER_SAMPLE_RATE)
+    if not samples.size:
+        return {
+            "emotion": None,
+            "emotionConfidence": None,
+            "supported": True,
+            "insufficientAudio": True,
+            "scores": {},
+        }
+
+    speech_samples = crop_to_speech(samples, SER_SAMPLE_RATE)
+    if speech_samples is None:
+        return {
+            "emotion": None,
+            "emotionConfidence": None,
+            "supported": True,
+            "insufficientAudio": True,
+            "scores": {},
+        }
+
+    prediction = MULTILINGUAL_EMOTION_MODEL.classify(speech_samples, SER_SAMPLE_RATE)
+    scores = smooth_ser_scores(session_id, prediction["scores"])
+    ranked_scores = sorted(scores.values(), reverse=True)
+    emotion = max(scores, key=scores.get)
+    confidence = scores[emotion]
+    margin = ranked_scores[0] - ranked_scores[1] if len(ranked_scores) > 1 else ranked_scores[0]
+    result: dict[str, object] = {
+        "emotion": None,
+        "emotionConfidence": None,
+        "supported": True,
+        "scores": {label: round(score, 4) for label, score in scores.items()},
+        "inferenceLatencyMs": prediction["inferenceLatencyMs"],
+        "model": "multilingual-ser",
+    }
+    if confidence < SER_CONFIDENCE_THRESHOLD or margin < SER_MIN_MARGIN:
+        result["uncertain"] = True
+        return result
+    result.update(
+        emotion=emotion,
+        emotionConfidence=confidence,
+        uncertain=False,
+    )
+    return result
 
 
 def classify_speechbrain_file(path: str) -> dict[str, str | float | None]:
@@ -495,8 +684,9 @@ async def transcribe(
             }
 
         segments = await run_in_threadpool(transcribe_file, temp_path, language)
-        text = limit_repeated_words(" ".join(segment.text.strip() for segment in segments).strip())
-        chunk_end = max((segment.end for segment in segments), default=0)
+        reliable_segments = [segment for segment in segments if is_reliable_transcription_segment(segment)]
+        text = limit_repeated_words(" ".join(segment.text.strip() for segment in reliable_segments).strip())
+        chunk_end = max((segment.end for segment in reliable_segments), default=0)
         return {
             "text": text,
             "language": language,
@@ -515,13 +705,13 @@ async def transcribe(
 
 
 @app.post("/emotion")
-async def analyze_emotion(request: Request, language: str = "en"):
+async def analyze_emotion(
+    request: Request,
+    language: str = "en",
+    session_id: str | None = None,
+):
     if language not in ALLOWED_LANGUAGES:
         raise HTTPException(status_code=400, detail="Language must be one of: en, hi, te")
-    if language not in EMOTION_LANGUAGES:
-        return {"emotion": None, "emotionConfidence": None, "supported": False}
-    if not EMOTION_ENABLED or EMOTION_MODEL is None:
-        raise HTTPException(status_code=503, detail="Speech emotion model is unavailable")
 
     audio = await request.body()
     if not audio:
@@ -538,10 +728,35 @@ async def analyze_emotion(request: Request, language: str = "en"):
             temp_path = audio_file.name
 
         if not has_speech_energy(temp_path):
-            return {"emotion": None, "emotionConfidence": None, "supported": True, "uncertain": True}
+            return {
+                "emotion": None,
+                "emotionConfidence": None,
+                "supported": True,
+                "uncertain": True,
+                "insufficientAudio": True,
+                "scores": {},
+            }
 
-        result = await run_in_threadpool(classify_emotion_file, temp_path)
-        if COMPARISON_MODEL is not None:
+        if language in {"hi", "te"}:
+            if not EMOTION_ENABLED or MULTILINGUAL_EMOTION_MODEL is None:
+                return {
+                    "emotion": None,
+                    "emotionConfidence": None,
+                    "supported": True,
+                    "unavailable": True,
+                    "scores": {},
+                }
+            result = await run_in_threadpool(
+                classify_multilingual_emotion_file,
+                temp_path,
+                session_id,
+            )
+        else:
+            if not EMOTION_ENABLED or EMOTION_MODEL is None:
+                raise HTTPException(status_code=503, detail="Speech emotion model is unavailable")
+            result = await run_in_threadpool(classify_emotion_file, temp_path)
+
+        if language == "en" and COMPARISON_MODEL is not None:
             try:
                 comparison = await run_in_threadpool(classify_speechbrain_file, temp_path)
                 model_comparison = result.setdefault("modelComparison", {})
@@ -566,7 +781,7 @@ async def analyze_emotion(request: Request, language: str = "en"):
                     if owner is not None:
                         diagnostic["ownerType"] = type(owner).__name__
                 result.setdefault("modelComparison", {})["speechbrain"] = diagnostic
-        else:
+        elif language == "en":
             result.setdefault("modelComparison", {})["speechbrain"] = {
                 "available": False,
                 "error": COMPARISON_MODEL_LOAD_ERROR or "ModelUnavailable",
@@ -575,6 +790,8 @@ async def analyze_emotion(request: Request, language: str = "en"):
         return {**(result or {}), "supported": True}
     except HTTPException:
         raise
+    except (wave.Error, EOFError, struct.error) as error:
+        raise HTTPException(status_code=400, detail="Invalid PCM WAV audio") from error
     except Exception as error:
         logger.warning("Speech emotion inference failed (%s)", type(error).__name__)
         raise HTTPException(status_code=500, detail="Could not analyze speech emotion") from error

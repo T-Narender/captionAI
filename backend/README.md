@@ -197,7 +197,7 @@ Send a binary `Buffer`/`ArrayBuffer` or a base64 string in `audioChunk` (or `chu
 socket.emit('audio_chunk', { sessionId, audioChunk }, (ack) => console.log(ack))
 ```
 
-Chunks must be 1 MB or smaller and the socket must have started that active session. The server logs socket ID, session ID, and byte count, then calls `processAudioChunk()`. The temporary mock emits `caption` and `emotion`; an acknowledgement also includes the caption. A future partial result can use `caption_update`. The `emotion` event includes the session ID, label, confidence, and segment times. No raw audio or mock transcript is stored.
+Chunks must be 1 MB or smaller and the socket must have started that active session. The server logs socket ID, session ID, and byte count, then calls `processAudioChunk()`. In real ASR modes, the transcript branch and the audio-only SER branch run independently; emotion updates are joined to the caption by transcript ID. `caption_update` reports pending, uncertain, unavailable, or accepted emotion states, and the `emotion` event includes the session ID, label, confidence, class scores, and segment times. Mock captions do not contain fabricated emotion labels. No raw audio is stored.
 
 ### `pause_session` and `resume_session`
 

@@ -336,4 +336,11 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    import sys
+
+    if "--ravdess-dir" in sys.argv or "--crema-d-dir" in sys.argv:
+        raise SystemExit(main())
+
+    from train_ser_multilingual import main as multilingual_main
+
+    raise SystemExit(multilingual_main())

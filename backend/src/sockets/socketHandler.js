@@ -1,4 +1,5 @@
 import { analyzeAudioEmotion, processAudioChunk } from '../services/aiService.js'
+import mongoose from 'mongoose'
 import { completeSession, pauseSession, resumeSession, startSession } from '../services/sessionService.js'
 import Session from '../models/Session.js'
 import Transcript from '../models/Transcript.js'
@@ -7,19 +8,53 @@ import { logger } from '../utils/logger.js'
 import { readAccessToken, verifyAccessToken } from '../utils/authCrypto.js'
 
 const MAX_CHUNK_BYTES = 1024 * 1024
+const DATABASE_ERROR_LOG_INTERVAL_MS = 30000
 
-function sendSocketError(socket, error, acknowledge) {
+function isDatabaseConnectionError(error) {
+  const name = error?.name ?? ''
+  const message = error?.message ?? ''
+  return error?.databaseUnavailable === true
+    || name.startsWith('Mongo')
+    || /connection <monitor>.*closed|server selection timed out|topology.*closed|connection.*closed|buffering timed out/i.test(message)
+}
+
+function requireDatabaseConnection() {
+  if (mongoose.connection.readyState === 1) return
+
+  const error = new AppError('Database connection is temporarily unavailable. Please try again shortly.', 503)
+  error.safeForClient = true
+  error.databaseUnavailable = true
+  throw error
+}
+
+function sendSocketError(socket, error, acknowledge, lastDatabaseErrorLog) {
   const statusCode = error.statusCode ?? 500
-  if (statusCode >= 500) {
+  const databaseUnavailable = isDatabaseConnectionError(error)
+  let shouldNotifySocket = true
+  if (databaseUnavailable) {
+    const now = Date.now()
+    const lastLoggedAt = lastDatabaseErrorLog.get(socket.id) ?? 0
+    if (now - lastLoggedAt >= DATABASE_ERROR_LOG_INTERVAL_MS) {
+      lastDatabaseErrorLog.set(socket.id, now)
+      logger.warn('MongoDB unavailable while processing socket events', {
+        socketId: socket.id,
+        errorType: error.name ?? 'MongoError',
+      })
+    } else {
+      shouldNotifySocket = false
+    }
+  } else if (statusCode >= 500) {
     logger.error('Socket event failed', { socketId: socket.id, message: error.message })
   }
   const response = {
     success: false,
-    message: statusCode >= 500 && !error.safeForClient
-      ? 'Unable to process socket event'
-      : error.message,
+    message: databaseUnavailable
+      ? 'Database connection is temporarily unavailable. Please try again shortly.'
+      : statusCode >= 500 && !error.safeForClient
+        ? 'Unable to process socket event'
+        : error.message,
   }
-  socket.emit('error', response)
+  if (shouldNotifySocket) socket.emit('error', response)
   if (typeof acknowledge === 'function') acknowledge(response)
 }
 
@@ -40,6 +75,7 @@ function requirePayloadObject(payload) {
 
 export function registerSocketHandlers(io) {
   const sessionBySocket = new Map()
+  const lastDatabaseErrorLog = new Map()
 
   io.use((socket, next) => {
     try {
@@ -58,18 +94,20 @@ export function registerSocketHandlers(io) {
     socket.on('start_session', async (payload = {}, acknowledge) => {
       try {
         const { sessionId } = requirePayloadObject(payload)
+        requireDatabaseConnection()
         const session = await startSession(sessionId, socket.data.userId)
         sessionBySocket.set(socket.id, session.id)
         const response = { success: true, sessionId: session.id, status: session.status }
         if (typeof acknowledge === 'function') acknowledge(response)
       } catch (error) {
-        sendSocketError(socket, error, acknowledge)
+        sendSocketError(socket, error, acknowledge, lastDatabaseErrorLog)
       }
     })
 
     socket.on('pause_session', async (payload = {}, acknowledge) => {
       try {
         requirePayloadObject(payload)
+        requireDatabaseConnection()
         const sessionId = payload.sessionId ?? sessionBySocket.get(socket.id)
         if (!sessionId || sessionBySocket.get(socket.id) !== sessionId) {
           throw new AppError('Socket is not connected to this session', 403)
@@ -79,13 +117,14 @@ export function registerSocketHandlers(io) {
         const response = { success: true, sessionId: session.id, paused: true }
         if (typeof acknowledge === 'function') acknowledge(response)
       } catch (error) {
-        sendSocketError(socket, error, acknowledge)
+        sendSocketError(socket, error, acknowledge, lastDatabaseErrorLog)
       }
     })
 
     socket.on('resume_session', async (payload = {}, acknowledge) => {
       try {
         requirePayloadObject(payload)
+        requireDatabaseConnection()
         const sessionId = payload.sessionId ?? sessionBySocket.get(socket.id)
         if (!sessionId || sessionBySocket.get(socket.id) !== sessionId) {
           throw new AppError('Socket is not connected to this session', 403)
@@ -95,13 +134,14 @@ export function registerSocketHandlers(io) {
         const response = { success: true, sessionId: session.id, paused: false }
         if (typeof acknowledge === 'function') acknowledge(response)
       } catch (error) {
-        sendSocketError(socket, error, acknowledge)
+        sendSocketError(socket, error, acknowledge, lastDatabaseErrorLog)
       }
     })
 
     socket.on('audio_chunk', async (payload = {}, acknowledge) => {
       try {
         requirePayloadObject(payload)
+        requireDatabaseConnection()
         const sessionId = payload.sessionId ?? sessionBySocket.get(socket.id)
         if (!sessionId || sessionBySocket.get(socket.id) !== sessionId) {
           throw new AppError('Socket is not connected to this session', 403)
@@ -122,7 +162,11 @@ export function registerSocketHandlers(io) {
         }
 
         logger.info('Audio chunk received', { socketId: socket.id, sessionId, chunkSize })
-        const emotionMetadata = { language: session.language, mimeType: payload.mimeType }
+        const emotionMetadata = {
+          sessionId,
+          language: session.language,
+          mimeType: payload.mimeType,
+        }
         const startEmotionAnalysis = () => analyzeAudioEmotion(emotionChunk, emotionMetadata)
           .then((emotionResult) => ({ emotionResult }), (emotionError) => ({ emotionError }))
         // Groq ASR runs remotely, so SER can use the same audio concurrently and
@@ -153,7 +197,7 @@ export function registerSocketHandlers(io) {
           sessionId,
           ...result,
           ...(result.source === 'whisper'
-            ? { emotionPending: session.language === 'en', emotionUnsupported: session.language !== 'en' }
+            ? { emotionPending: true }
             : {}),
         }
 
@@ -214,6 +258,30 @@ export function registerSocketHandlers(io) {
               return
             }
 
+            if (emotionResult.unavailable) {
+              if (socket.connected) {
+                socket.emit('caption_update', {
+                  sessionId,
+                  transcriptId: caption.transcriptId,
+                  emotionPending: false,
+                  emotionUnavailable: true,
+                })
+              }
+              return
+            }
+
+            if (emotionResult.insufficientAudio) {
+              if (socket.connected) {
+                socket.emit('caption_update', {
+                  sessionId,
+                  transcriptId: caption.transcriptId,
+                  emotionPending: false,
+                  emotionInsufficientAudio: true,
+                })
+              }
+              return
+            }
+
             const emotionConfidence = Number(emotionResult.emotionConfidence)
             if (!emotionResult.emotion || !Number.isFinite(emotionConfidence)) {
               if (socket.connected) {
@@ -222,6 +290,10 @@ export function registerSocketHandlers(io) {
                   transcriptId: caption.transcriptId,
                   emotionPending: false,
                   emotionUncertain: emotionResult.uncertain !== false,
+                  ...(emotionResult.scores ? { emotionScores: emotionResult.scores } : {}),
+                  ...(Number.isFinite(emotionResult.inferenceLatencyMs)
+                    ? { emotionInferenceLatencyMs: emotionResult.inferenceLatencyMs }
+                    : {}),
                 })
               }
               return
@@ -239,6 +311,10 @@ export function registerSocketHandlers(io) {
               transcriptId: caption.transcriptId,
               emotion: emotionResult.emotion,
               emotionConfidence,
+              emotionScores: emotionResult.scores ?? {},
+              ...(Number.isFinite(emotionResult.inferenceLatencyMs)
+                ? { emotionInferenceLatencyMs: emotionResult.inferenceLatencyMs }
+                : {}),
               confidence: emotionConfidence,
               emotionPending: false,
             }
@@ -249,12 +325,24 @@ export function registerSocketHandlers(io) {
                 transcriptId: caption.transcriptId,
                 emotion: emotionResult.emotion,
                 confidence: emotionConfidence,
+                scores: emotionResult.scores ?? {},
+                ...(Number.isFinite(emotionResult.inferenceLatencyMs)
+                  ? { inferenceLatencyMs: emotionResult.inferenceLatencyMs }
+                  : {}),
                 startTime: result.startTime,
                 endTime: result.endTime,
               })
             }
           }).catch(() => {
             logger.warn('Speech emotion update failed', { socketId: socket.id, sessionId })
+            if (socket.connected) {
+              socket.emit('caption_update', {
+                sessionId,
+                transcriptId: caption.transcriptId,
+                emotionPending: false,
+                emotionUnavailable: true,
+              })
+            }
           })
           return
         }
@@ -269,13 +357,14 @@ export function registerSocketHandlers(io) {
         }
         if (typeof acknowledge === 'function') acknowledge({ success: true, caption })
       } catch (error) {
-        sendSocketError(socket, error, acknowledge)
+        sendSocketError(socket, error, acknowledge, lastDatabaseErrorLog)
       }
     })
 
     socket.on('end_session', async (payload = {}, acknowledge) => {
       try {
         const { sessionId: requestedSessionId } = requirePayloadObject(payload)
+        requireDatabaseConnection()
         const sessionId = requestedSessionId ?? sessionBySocket.get(socket.id)
         if (!sessionId || sessionBySocket.get(socket.id) !== sessionId) {
           throw new AppError('Socket is not connected to this session', 403)
@@ -291,12 +380,13 @@ export function registerSocketHandlers(io) {
         socket.emit('session_complete', response)
         if (typeof acknowledge === 'function') acknowledge({ success: true, ...response })
       } catch (error) {
-        sendSocketError(socket, error, acknowledge)
+        sendSocketError(socket, error, acknowledge, lastDatabaseErrorLog)
       }
     })
 
     socket.on('disconnect', (reason) => {
       sessionBySocket.delete(socket.id)
+      lastDatabaseErrorLog.delete(socket.id)
       logger.info('Socket disconnected', { socketId: socket.id, reason })
     })
   })

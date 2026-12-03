@@ -276,7 +276,7 @@ export default function SessionDetails() {
             )}
           </ol>
           <p className="border-t border-line bg-canvas px-5 py-3 text-xs leading-5 text-subtle sm:px-7">
-            Emotion labels are uncertain estimates of vocal tone. The current local model supports English speech only.
+            Emotion is estimated from speech audio, not transcript text. Hindi/Telugu emotion requires a trained local model and may be unavailable.
           </p>
         </section>
       </div>

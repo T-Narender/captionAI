@@ -97,7 +97,7 @@ async function transcribeGroq(audioChunk, metadata) {
     : process.env.GROQ_MULTILINGUAL_WHISPER_MODEL ?? 'whisper-large-v3'
   form.append('model', model)
   form.append('language', language)
-  form.append('response_format', 'json')
+  form.append('response_format', 'verbose_json')
   form.append('temperature', '0')
 
   let response
@@ -123,11 +123,23 @@ async function transcribeGroq(audioChunk, metadata) {
   } catch {
     throw new Error('Groq API returned an invalid response')
   }
-  if (typeof result.text !== 'string') throw new Error('Groq API response did not contain a transcript')
+  if (!Array.isArray(result.segments)) throw new Error('Groq API response did not contain segment metadata')
+
+  const keptSegments = result.segments.filter((segment) => {
+    const noSpeechProbability = Number(segment.no_speech_prob)
+    const averageLogProbability = Number(segment.avg_logprob)
+    const compressionRatio = Number(segment.compression_ratio)
+    if (Number.isFinite(compressionRatio) && compressionRatio > 2.4) return false
+    return !(Number.isFinite(noSpeechProbability)
+      && Number.isFinite(averageLogProbability)
+      && noSpeechProbability > 0.6
+      && averageLogProbability < -1.0)
+  })
+  const text = keptSegments.map((segment) => segment.text?.trim() ?? '').filter(Boolean).join(' ').trim()
 
   const startTime = Number.isFinite(metadata.startTime) ? metadata.startTime : 0
   return {
-    text: result.text,
+    text,
     language,
     startTime,
     endTime: startTime + (Number.isFinite(metadata.duration) ? metadata.duration : 3),
@@ -169,11 +181,11 @@ export async function analyzeAudioEmotion(audioChunk, metadata = {}) {
   if (mode !== 'whisper' && mode !== 'groq') return null
 
   const language = metadata.language ?? 'en'
-  if (language !== 'en') return { supported: false }
-
   const serviceUrl = process.env.AI_SERVICE_URL ?? 'http://localhost:8000'
+  const query = new URLSearchParams({ language })
+  if (typeof metadata.sessionId === 'string') query.set('session_id', metadata.sessionId)
   try {
-    const response = await fetch(`${serviceUrl.replace(/\/$/, '')}/emotion?language=${encodeURIComponent(language)}`, {
+    const response = await fetch(`${serviceUrl.replace(/\/$/, '')}/emotion?${query}`, {
       method: 'POST',
       headers: { 'Content-Type': metadata.mimeType ?? 'audio/wav' },
       body: toBuffer(audioChunk),
@@ -268,8 +280,6 @@ function createMockCaption(metadata) {
     language: metadata.language ?? 'en',
     startTime,
     endTime: startTime + 2,
-    emotion: 'neutral',
-    emotionConfidence: 0.85,
     source: 'mock',
   }
 }

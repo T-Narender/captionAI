@@ -1,0 +1,7 @@
+__pycache__/
+.models/
+models/
+*-audio-cache/
+runtime.*.log
+wav2vec2_checkpoints/
+.env

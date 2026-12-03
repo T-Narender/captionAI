@@ -33,7 +33,7 @@ export default function CaptionDisplay({ caption, status, fontSize = 'regular', 
             <span aria-hidden="true" className="h-1 w-1 rounded-full bg-line" />
             <span className="tabular-nums">{formatTimestamp(caption.startTime)}</span>
             <span aria-hidden="true" className="h-1 w-1 rounded-full bg-line" />
-            <span className="capitalize">{caption.emotion ? `${caption.emotion} tone` : caption.emotionPending ? 'Emotion analysis pending' : caption.emotionUnsupported ? 'Emotion analysis supports English only' : caption.emotionUncertain ? 'Emotion unclear' : 'Emotion not analyzed'}</span>
+            <span className="capitalize">{caption.emotion ? `${caption.emotion} vocal tone` : caption.emotionPending ? 'Voice emotion analysis pending' : caption.emotionUnsupported ? 'Voice emotion unsupported' : caption.emotionUnavailable ? 'Voice model unavailable' : caption.emotionInsufficientAudio ? 'Insufficient speech audio' : caption.emotionUncertain ? 'Vocal emotion unclear' : 'Voice emotion not analyzed'}</span>
           </div>
         </div>
       ) : (

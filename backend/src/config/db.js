@@ -1,6 +1,21 @@
 import mongoose from 'mongoose'
 import { logger } from '../utils/logger.js'
 
+const connection = mongoose.connection
+
+connection.on('disconnected', () => {
+  logger.warn('MongoDB connection lost; the driver will attempt to reconnect')
+})
+
+connection.on('reconnected', () => {
+  logger.info('MongoDB connection restored')
+})
+
+connection.on('error', (error) => {
+  // Do not log driver messages here: some include network details.
+  logger.warn('MongoDB connection error', { errorType: error.name ?? 'MongoError' })
+})
+
 export async function connectDB() {
   try {
     const connection = process.env.MONGODB_URI

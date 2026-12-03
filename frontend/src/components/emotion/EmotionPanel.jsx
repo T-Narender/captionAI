@@ -14,16 +14,22 @@ export default function EmotionPanel({ caption, recentEmotions }) {
   const style = emotionStyles[emotion] ?? emotionStyles.neutral
   const emotionDisplay = getEmotionPresentation(caption?.emotion)
   const sourceLabel = caption?.emotion
-    ? (caption.source === 'mock' ? 'Mock sample' : 'Local speech model')
+    ? 'Voice model'
     : caption?.emotionPending
       ? 'Analyzing'
       : caption?.emotionUncertain
         ? 'Uncertain'
         : caption?.emotionUnsupported
-          ? 'English only'
+          ? 'Unsupported language'
           : caption?.emotionUnavailable
             ? 'Unavailable'
-            : 'Pending'
+            : caption?.emotionInsufficientAudio
+              ? 'Insufficient audio'
+              : 'Pending'
+  const emotionScores = caption?.emotionScores ?? caption?.scores ?? {}
+  const sortedScores = Object.entries(emotionScores)
+    .filter(([, score]) => Number.isFinite(score))
+    .sort((left, right) => right[1] - left[1])
 
   return (
     <section aria-labelledby="emotion-heading" className="rounded-lg border border-line bg-surface p-5">
@@ -60,11 +66,27 @@ export default function EmotionPanel({ caption, recentEmotions }) {
           {caption?.emotionUncertain
             ? 'No label is shown because the model score or its lead over the next label was too small.'
             : caption?.emotionUnsupported
-              ? 'This speech emotion model currently supports English audio.'
+                ? 'This speech emotion model does not support the selected language.'
               : caption?.emotionUnavailable
-                ? 'Speech emotion analysis could not run for this caption.'
-                : 'An uncertain vocal-tone estimate, not a reliable assessment of how someone feels.'}
+                  ? 'The voice emotion model is not installed or could not run. Captions continue normally.'
+                  : caption?.emotionInsufficientAudio
+                    ? 'There was not enough clear speech audio to estimate vocal emotion.'
+                    : 'An uncertain vocal-tone estimate, not a reliable assessment of how someone feels.'}
         </p>
+        {sortedScores.length > 0 && (
+            <div className="mt-4 space-y-2" aria-label="Voice emotion model probabilities">
+              <p className="text-xs font-medium text-subtle">Voice-only model probabilities</p>
+              {sortedScores.map(([label, score]) => (
+                <div key={label} className="flex items-center gap-2 text-xs">
+                  <span className="w-16 capitalize text-muted">{label}</span>
+                  <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-surface-subtle">
+                    <div className="h-full rounded-full bg-brand" style={{ width: `${Math.max(0, Math.min(100, score * 100))}%` }} />
+                  </div>
+                  <span className="w-10 text-right tabular-nums text-subtle">{Math.round(score * 100)}%</span>
+                </div>
+              ))}
+            </div>
+        )}
       </div>
 
       <div className="mt-5">
@@ -84,7 +106,7 @@ export default function EmotionPanel({ caption, recentEmotions }) {
         </div>
         <div className="mt-2 flex justify-between text-[10px] text-subtle"><span>Earlier</span><span>Now</span></div>
       </div>
-      <p className="mt-4 border-t border-line pt-3 text-xs leading-5 text-subtle">Emotion labels are model estimates. The panel omits low-consensus predictions instead of forcing a label.</p>
+      <p className="mt-4 border-t border-line pt-3 text-xs leading-5 text-subtle">Emotion is estimated from speech audio only, never from the transcript. Predictions can be uncertain and are not a reliable assessment of someone’s feelings.</p>
     </section>
   )
 }
